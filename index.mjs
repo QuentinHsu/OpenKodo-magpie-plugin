@@ -84,11 +84,22 @@ const modalitiesOf = (m) => {
 }
 
 const isUsableModel = (m) => {
-  const kind = typeof m?.kind === "string" ? m.kind.trim() : ""
-  if (kind && kind !== "chat") return false
   if (m?.is_active === false) return false
   if (m?.coming_soon === true) return false
   return true
+}
+
+// Output modality follows architecture.output_modalities, falling back to the
+// kind: image models generate images, video models stay text-shaped here
+// (their wire format is not a chat completion), chat models emit text.
+const outputModalitiesOf = (m) => {
+  const declared = m?.architecture?.output_modalities
+  const output = (Array.isArray(declared) && declared.length ? declared.map(String) : []).filter(Boolean)
+  if (output.length) return output
+  const kind = typeof m?.kind === "string" ? m.kind.trim() : ""
+  if (kind === "image") return ["image"]
+  if (kind === "video") return ["video"]
+  return ["text"]
 }
 
 // Descriptor fields win over the public catalog, except null/undefined/blank
@@ -103,11 +114,12 @@ const mergeModel = (catalogModel, descriptor) => {
   return out
 }
 
-const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWrite, efforts, inputModalities, reasoning, toolCall, also }) => {
+const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWrite, efforts, inputModalities, outputModalities, reasoning, toolCall, also }) => {
   const levels = efforts ?? []
   const thinks = reasoning ?? levels.length > 0
   const ctx = context || 1_000_000
   const modalities = inputModalities.length ? inputModalities : ["text"]
+  const outModalities = outputModalities.length ? outputModalities : ["text"]
   const attachment = modalities.includes("image")
   const toolcall = toolCall ?? true
   return {
@@ -129,9 +141,9 @@ const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWr
       toolcall,
       attachment,
       input: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, modalities.includes(k)])),
-      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: Object.fromEntries(["text", "image", "audio", "video", "pdf"].map((k) => [k, outModalities.includes(k)])),
     },
-    modalities: { input: modalities, output: ["text"] },
+    modalities: { input: modalities, output: outModalities },
     // OpenCode reads `reasoning`/`variants`; magpie's internalOf folds them
     // into capabilities.reasoning. Both hosts then see the same levels.
     ...(levels.length ? { variants: variantsOf(levels) } : {}),
@@ -152,6 +164,7 @@ const fallbackModels = () =>
         cache: m.cache,
         efforts: m.efforts,
         inputModalities: m.vision ? ["text", "image"] : ["text"],
+        outputModalities: ["text"],
       }),
     ]),
   )
@@ -185,62 +198,8 @@ async function fetchModelList(url, headers, signal) {
   return models.filter(m => typeof (m?.code || m?.id) === "string" && (m.code || m.id).trim())
 }
 
-const MODEL_CHECK_TTL = 5 * 60_000
-const MODEL_CHECK_TIMEOUT = 10_000
-const MODEL_CHECK_WORKERS = 6
-
-const abortReason = (signal) =>
-  signal?.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" })
-
-async function mapLimit(items, limit, run) {
-  const out = new Array(items.length)
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++
-      out[index] = await run(items[index], index)
-    }
-  })
-  await Promise.all(workers)
-  return out
-}
-
-// The catalog can list models the API answers 404 for. Keep only models the
-// per-model endpoint knows; leave a model in when the check itself fails so
-// an outage of this endpoint never empties the picker. Checks are scoped to
-// the credential and cached briefly, and run with bounded concurrency.
-async function modelExists(id, key, signal, cache) {
-  if (signal?.aborted) throw abortReason(signal)
-  const cacheKey = `${key ?? ""}\0${id}`
-  const now = Date.now()
-  const hit = cache.get(cacheKey)
-  if (hit && hit.expiresAt > now) return hit.exists
-  const timeout = AbortSignal.timeout(MODEL_CHECK_TIMEOUT)
-  const combined = signal
-    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
-    : timeout
-  try {
-    const headers = { Accept: "application/json" }
-    if (key) headers.Authorization = `Bearer ${key}`
-    const res = await fetch(`${BASE}/models/${encodeURIComponent(id)}`, {
-      headers,
-      signal: combined,
-    })
-    if (res.body && typeof res.body.cancel === "function") await res.body.cancel().catch(() => {})
-    const exists = res.status !== 404
-    if (cache.size > 256) {
-      for (const [entry, value] of cache) if (value.expiresAt <= now) cache.delete(entry)
-    }
-    cache.set(cacheKey, { exists, expiresAt: Date.now() + MODEL_CHECK_TTL })
-    return exists
-  } catch (e) {
-    if (signal?.aborted) throw e
-    if (combined?.aborted && !timeout.aborted) throw e
-    return true
-  }
-}
-
-async function fetchModels(key, signal, cache = new Map()) {
+async function fetchModels(key, signal) {
+  if (signal?.aborted) throw signal.reason
   // The account list supplies efforts and available IDs. The public catalog
   // supplies prices and limits even when /v1/models only gives descriptors.
   const [accountResult, publicResult] = await Promise.allSettled([
@@ -268,6 +227,7 @@ async function fetchModels(key, signal, cache = new Map()) {
     const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
     const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
     const inputModalities = modalitiesOf(m)
+    const outputModalities = outputModalitiesOf(m)
     const cacheWriteMicros = m.offpeak_cache_write_price_micros_per_mtok ?? m.cache_write_price_micros_per_mtok
     out[id] = modelRecord({
       name: m.name || id,
@@ -283,27 +243,17 @@ async function fetchModels(key, signal, cache = new Map()) {
         : { cacheWrite: Number(cacheWriteMicros) / 1_000_000 }),
       efforts,
       inputModalities,
+      outputModalities,
       reasoning,
       toolCall: toolCallOf(m),
       also: protocolsOf(m),
     })
   }
 
-  const ids = Object.keys(out)
-  if (ids.length) {
-    const checks = await mapLimit(ids, MODEL_CHECK_WORKERS, async (id) => [
-      id,
-      await modelExists(id, key, signal, cache),
-    ])
-    const alive = {}
-    for (const [id, ok] of checks) if (ok) alive[id] = out[id]
-    if (Object.keys(alive).length) return alive
-  }
   return Object.keys(out).length ? out : fallbackModels()
 }
 
 export const OpenKodoAuthPlugin = async () => {
-  const modelCache = new Map()
   return {
   config: async (cfg) => {
     cfg.provider ??= {}
@@ -322,7 +272,7 @@ export const OpenKodoAuthPlugin = async () => {
       try {
         // Strictly the credential handed to this call: a shared closure key
         // would let one account's listing ride on another account's sign-in.
-        return await fetchModels(keyOf(auth), signal, modelCache)
+        return await fetchModels(keyOf(auth), signal)
       } catch (e) {
         if (signal?.aborted) throw e
         if (provider?.models && Object.keys(provider.models).length) return provider.models
