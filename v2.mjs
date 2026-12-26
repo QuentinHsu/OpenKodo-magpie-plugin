@@ -27,15 +27,8 @@
 // session, plus magpie usage card, are 1.x-only and stay there.
 
 import * as v1 from "./index.mjs"
-
-const ID = "openkodo"
-const NAME = "OpenKodo"
-const BASE = "https://api.openkodo.ai/v1"
-const WEBSITE = "https://openkodo.ai"
-const PACKAGE = "@ai-sdk/openai-compatible"
-const ICON = "https://openkodo.ai/openkodo-logo.svg"
-
-const readKey = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
+import { BASE, ICON, ID, NAME, PACKAGE, WEBSITE } from "./lib/constants.mjs"
+import { isApiKey, keyOf as readKey } from "./lib/auth.mjs"
 
 const isRecord = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
 
@@ -159,7 +152,7 @@ const registerKeyMethod = async (plugin, ctx) => {
   const authorize = typeof method?.authorize === "function"
     ? async (inputs) => {
         const key = String(inputs?.apiKey ?? inputs?.key ?? "").trim()
-        if (!key.startsWith("ok_live_")) return { type: "failed", error: "Enter an OpenKodo API key" }
+        if (!isApiKey(key)) return { type: "failed", error: "Enter an OpenKodo API key" }
         const result = await method.authorize({ ...inputs, apiKey: key })
         if (result?.type !== "success") return result
         return { type: "success", key, metadata: { ...(result.metadata ?? {}), provider: ID } }

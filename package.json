@@ -19,6 +19,7 @@
   },
   "files": [
     "index.mjs",
+    "lib/",
     "v1.mjs",
     "v2.mjs",
     "README.md",
